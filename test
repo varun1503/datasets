@@ -1,9 +1,9 @@
-Key Ideas and Technical Contributions Delivered
+Overall New HON Margin Improvement
 
-1. Web Search Caching: Proposed a caching mechanism to avoid repeated web searches for the same MPN within a conversation, improving response time, reducing redundant API calls, and optimizing application cost.
+Key Deliverables:
 
-2. Intent- and Action-Based Context Storage: Proposed storing conversation context based on user intent and actions to improve context management, follow-up handling, and response accuracy.
+1. Web Search POC: Lead and deliver a web search-based intelligence solution for SKU/MPN research, including alternative part identification, specification comparison, and intelligent search. Implement web caching, intent- and action-based context storage, turn grouping, and MPN disambiguation to reduce redundant searches, improve response accuracy, and optimize application costs.
 
-3. Turn Grouping in Conversations: Proposed grouping conversation turns to maintain context across multiple user queries and improve follow-up understanding.
+2. Agentic AI System POC: Design and deliver an agentic AI solution with intelligent intent detection, task orchestration, tool integration, and context-aware execution to automate complex business workflows and improve operational efficiency.
 
-4. MPN Disambiguation: Proposed a clarification mechanism when users mention two different types of MPNs in the same conversation. The system should identify the ambiguity and ask the user to clarify before initiating a search or taking action.
+3. Business Value: Align both POCs with the 2026/27 ReEngineering roadmap, demonstrate measurable business value through improved productivity, reduced operational costs, and reusable AI capabilities, and contribute towards the targeted 40% MOM value improvement in 2026.
