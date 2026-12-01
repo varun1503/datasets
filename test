@@ -1,5 +1,1 @@
-1. Application Optimization & Cost Efficiency: Identify and implement optimization opportunities to reduce infrastructure, cloud, LLM/API, and database costs.
-
-2. Proactive Reporting: Provide regular progress updates, stakeholder communication, and executive-level demonstrations of delivered outcomes.
-
-3. Best Practices & Automation: Implement at least 2 best practices or automation initiatives to improve application efficiency, reliability, and delivery speed.
+Before changing code, inspect the pending git diff and the current resolver. Then give me a plan and test matrix. Requirements: (1) apply rules per identifier based on its role, not keyword alone; (2) precedence: explicit user type existing protected rules (baseline price for SKU X stays unchanged) > new rules (BOM→SKU, baseline price→part, revenue→SKU) > catalog/fuzzy matching > existing ask; (3) conflicting rules or a missing catalog type means fall back to the existing ask; (4) log rule_id, detected role and resolved type per decision; (5) no new LLM calls, no unrelated refactors.
