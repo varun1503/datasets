@@ -1,1 +1,31 @@
-Before changing code, inspect the pending git diff and the current resolver. Then give me a plan and test matrix. Requirements: (1) apply rules per identifier based on its role, not keyword alone; (2) precedence: explicit user type existing protected rules (baseline price for SKU X stays unchanged) > new rules (BOM→SKU, baseline price→part, revenue→SKU) > catalog/fuzzy matching > existing ask; (3) conflicting rules or a missing catalog type means fall back to the existing ask; (4) log rule_id, detected role and resolved type per decision; (5) no new LLM calls, no unrelated refactors.
+Goal 1: VE/CE Productivity & Margin Improvement
+
+- Enable ≥30% of VECE seedbed opportunity pipeline value through ReEngineer.AI-assisted ideation, targeting ≥40% idea-to-project conversion.
+- Lead ≥2 POCs/pilots that scale AI-driven PCBA optimization, SKU intelligence or autonomous ideation, targeting ≥30% reduction in ideation event execution time.
+- Drive ≥15% reduction in AI application operating costs through model optimization, token efficiency, caching and infrastructure optimization.
+- Demonstrate measurable productivity improvements through automation and engineering efficiency.
+- Contribute to ≥1 IP disclosure through AI-driven engineering innovation.
+
+Goal 2: AI Transformation & Data Analytics
+
+- Lead delivery of ≥2 major ReEngineer.AI/SKDEN modules or AI capabilities (e.g., Web Search Assistant, Agentic AI, SKU Intelligence, Quality Notification) into production with measurable business value.
+- Develop ≥2 reusable AI/Agentic AI engineering capabilities with measurable adoption and productivity impact.
+- Deliver ≥1 predictive insight model and apply the data completeness/maturity framework to owned datasets.
+- Establish AI application evaluation mechanisms covering accuracy, response quality, reliability and performance.
+- Evaluate and pilot ≥1 emerging AI technology/tool and scale high-value solutions.
+
+Goal 3: Specific and Functional Goal
+
+- Deliver ≥90% of committed project milestones on time with zero critical production defects and ROI tracking for owned initiatives.
+- Take end-to-end ownership of assigned modules, including architecture, development, integration, testing and production deployment.
+- Improve application performance through latency, resource utilization and cost optimization.
+- Provide proactive reporting through monthly scorecards and executive showcases.
+- Deploy ≥2 engineering best practices/automations to improve execution efficiency.
+
+Goal 4: Champion Our People
+
+- Complete IDP and ≥1 advanced AI/GenAI/Data certification.
+- Champion AI fluency through ≥2 knowledge-sharing sessions and mentoring of junior team members.
+- Translate upskilling into ≥2 measurable business outcomes (ideas, automation or reusable assets).
+- Complete DFSS (Six Sigma certification) and adopt practices in daily execution.
+- Promote a collaborative, high-performance engineering culture through knowledge sharing and technical guidance.
