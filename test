@@ -1,31 +1,860 @@
-Goal 1: VE/CE Productivity & Margin Improvement
+from typing import Dict, Any
+from pathlib import Path
+import json
+import re
 
-- Enable ≥30% of VECE seedbed opportunity pipeline value through ReEngineer.AI-assisted ideation, targeting ≥40% idea-to-project conversion.
-- Lead ≥2 POCs/pilots that scale AI-driven PCBA optimization, SKU intelligence or autonomous ideation, targeting ≥30% reduction in ideation event execution time.
-- Drive ≥15% reduction in AI application operating costs through model optimization, token efficiency, caching and infrastructure optimization.
-- Demonstrate measurable productivity improvements through automation and engineering efficiency.
-- Contribute to ≥1 IP disclosure through AI-driven engineering innovation.
+import sqlalchemy
+from sqlalchemy import text
+from google.cloud.sql.connector import Connector, IPTypes
+import logging
 
-Goal 2: AI Transformation & Data Analytics
+from registry_manager import EmbeddingRegistryManager
+from input_file_loader import InputFileLoader
+from graph_preprocess_strategy import GraphPreprocessStrategy
+from semantic_preprocess_strategy import SemanticPreprocessStrategy
+from hierarchical_preprocess_strategy import HierarchicalPreprocessStrategy
+from graph_embedding_strategy import GraphEmbeddingStrategy
+from semantic_embedding_strategy import SemanticEmbeddingStrategy
+from hierarchical_embedding_strategy import HierarchicalEmbeddingStrategy
+from version_manager import VersionManager  # NEW
+from model import CsvToJsonInput, EmbeddingInput, SaveEmbeddingsInput
 
-- Lead delivery of ≥2 major ReEngineer.AI/SKDEN modules or AI capabilities (e.g., Web Search Assistant, Agentic AI, SKU Intelligence, Quality Notification) into production with measurable business value.
-- Develop ≥2 reusable AI/Agentic AI engineering capabilities with measurable adoption and productivity impact.
-- Deliver ≥1 predictive insight model and apply the data completeness/maturity framework to owned datasets.
-- Establish AI application evaluation mechanisms covering accuracy, response quality, reliability and performance.
-- Evaluate and pilot ≥1 emerging AI technology/tool and scale high-value solutions.
+logger = logging.getLogger(__name__)
 
-Goal 3: Specific and Functional Goal
 
-- Deliver ≥90% of committed project milestones on time with zero critical production defects and ROI tracking for owned initiatives.
-- Take end-to-end ownership of assigned modules, including architecture, development, integration, testing and production deployment.
-- Improve application performance through latency, resource utilization and cost optimization.
-- Provide proactive reporting through monthly scorecards and executive showcases.
-- Deploy ≥2 engineering best practices/automations to improve execution efficiency.
+class EmbeddingPipeline:
+    """Main embedding pipeline orchestrator."""
+    
+    def __init__(self, registry_path: str = "embedding_registry.yaml"):
+        self.registry = EmbeddingRegistryManager(registry_path)
+        
+        # Get base directory - use parent.parent for input/output resolution
+        current_file = Path(__file__).resolve()
+        self.base_dir = current_file.parent.parent  # /home/.../embeddings/
+        self.registry_dir = self.base_dir  # Resolve paths relative to base, not embeddings/embeddings/
+        
+        # Initialize version manager if enabled
+        versioning_config = self.registry.config.get('versioning', {})
+        self.version_manager = None
+        if versioning_config.get('enabled', False):
+            version_db_path = versioning_config.get('version_db_path', 'output/versions.json')
+            keep_latest = versioning_config.get('keep_latest', 5)
+            self.version_manager = VersionManager(
+                self._resolve_path(version_db_path),
+                keep_latest=keep_latest
+            )
+            print(f"✓ Version management enabled (keep latest {keep_latest})\n")
+        
+        self.preprocessor = None
+        self.embedder = None
+        
+        # Get Vertex AI config from registry
+        self.vertex_config = self.registry.config.get('vertex_ai', {})
+        self.project_id = self.vertex_config.get('project_id')
+        self.location = self.vertex_config.get('location', 'us-central1')
 
-Goal 4: Champion Our People
+        # Initialize PostgreSQL/PGVector connection
+        self.postgres_config = self.registry.config.get('postgres', {})
+        self.pg_engine = None
+        self.pg_connector = None
+        self._init_pg_connection()
 
-- Complete IDP and ≥1 advanced AI/GenAI/Data certification.
-- Champion AI fluency through ≥2 knowledge-sharing sessions and mentoring of junior team members.
-- Translate upskilling into ≥2 measurable business outcomes (ideas, automation or reusable assets).
-- Complete DFSS (Six Sigma certification) and adopt practices in daily execution.
-- Promote a collaborative, high-performance engineering culture through knowledge sharing and technical guidance.
+    def _init_pg_connection(self):
+        """Initialize Cloud SQL PostgreSQL connection once."""
+        if not self.postgres_config:
+            print("ℹ postgres config not found in registry; DB push disabled.")
+            return
+
+        required_keys = [
+            "project_id", "region", "instance_name",
+            "db_user", "db_password", "database_name"
+        ]
+        missing = [key for key in required_keys if not self.postgres_config.get(key)]
+        if missing:
+            print(f"ℹ postgres config missing keys {missing}; DB push disabled.")
+            return
+
+        project_id = self.postgres_config["project_id"]
+        region = self.postgres_config["region"]
+        instance_name = self.postgres_config["instance_name"]
+        db_user = self.postgres_config["db_user"]
+        db_password = self.postgres_config["db_password"]
+        database_name = self.postgres_config["database_name"]
+        ip_type_cfg = str(self.postgres_config.get("ip_type", "private")).lower()
+
+        ip_type = IPTypes.PRIVATE if ip_type_cfg == "private" else IPTypes.PUBLIC
+        self.pg_connector = Connector()
+
+        def getconn():
+            return self.pg_connector.connect(
+                f"{project_id}:{region}:{instance_name}",
+                "pg8000",
+                user=db_user,
+                password=db_password,
+                db=database_name,
+                ip_type=ip_type,
+            )
+
+        self.pg_engine = sqlalchemy.create_engine(
+            "postgresql+pg8000://",
+            creator=getconn,
+        )
+        print("✓ PostgreSQL connection initialized")
+
+    def _sanitize_table_name(self, table_name: str) -> str:
+        """Validate and sanitize table name to avoid SQL injection."""
+        if not table_name or not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', table_name):
+            raise ValueError(f"Invalid pg_tablename: {table_name}")
+        return table_name
+
+    def _ensure_pgvector_table(self, table_name: str, embedding_dimension: int) -> str:
+        """Create table if needed. Use vector type when available; fallback to TEXT."""
+        table_name = self._sanitize_table_name(table_name)
+
+        create_table_vector_sql = f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            id BIGSERIAL PRIMARY KEY,
+            chunk TEXT,
+            embedding vector({embedding_dimension}),
+            metadata JSONB,
+            created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+
+        create_table_text_sql = f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            id BIGSERIAL PRIMARY KEY,
+            chunk TEXT,
+            embedding TEXT,
+            metadata JSONB,
+            created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+
+        with self.pg_engine.begin() as conn:
+            try:
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+                conn.execute(text(create_table_vector_sql))
+                return "vector"
+            except Exception as e:
+                print(f"⚠️ pgvector not available ({e}), using TEXT embedding column")
+                conn.execute(text(create_table_text_sql))
+                return "text"
+
+    def _push_to_pgvector(self, table_name: str, save_input: SaveEmbeddingsInput, embedding_dimension: int):
+        """Push rows into PostgreSQL table, skipping chunks that already exist."""
+        if not self.pg_engine:
+            raise RuntimeError("PostgreSQL engine is not initialized")
+
+        table_name = self._sanitize_table_name(table_name)
+        embedding_col_type = self._ensure_pgvector_table(table_name, embedding_dimension)
+
+        # Fetch existing chunks from the table to avoid duplicates
+        with self.pg_engine.connect() as conn:
+            result = conn.execute(text(f"SELECT chunk FROM {table_name}"))
+            existing_chunks = {row[0] for row in result.fetchall()}
+        
+        if existing_chunks:
+            print(f"ℹ Found {len(existing_chunks)} existing chunks in {table_name}")
+
+        rows_to_insert = []
+        skipped_count = 0
+        max_len = max(len(save_input.texts), len(save_input.embeddings))
+        base_meta = save_input.metadata or {}
+
+        for i in range(max_len):
+            chunk_val = save_input.texts[i] if i < len(save_input.texts) else None
+            embedding_val = save_input.embeddings[i] if i < len(save_input.embeddings) else []
+
+            row_meta = dict(base_meta) if isinstance(base_meta, dict) else {"source_metadata": str(base_meta)}
+            row_meta["row_index"] = i
+
+            chunk_str = "" if chunk_val is None else (chunk_val if isinstance(chunk_val, str) else str(chunk_val))
+            
+            # Skip if chunk already exists in the table
+            if chunk_str in existing_chunks:
+                skipped_count += 1
+                continue
+            
+            embedding_str = str(embedding_val)
+
+            rows_to_insert.append({
+                "chunk": chunk_str,
+                "embedding": embedding_str,
+                "metadata": json.dumps(row_meta),
+            })
+
+        if skipped_count > 0:
+            print(f"ℹ Skipped {skipped_count} duplicate chunks")
+        
+        # Skip insert if no new rows to add
+        if not rows_to_insert:
+            print(f"ℹ All chunks already exist in {table_name}, skipping insert.")
+            return
+
+        if embedding_col_type == "vector":
+            insert_sql = text(f"""
+            INSERT INTO {table_name} (chunk, embedding, metadata)
+            VALUES (:chunk, :embedding, CAST(:metadata AS JSONB))
+            """)
+        else:
+            insert_sql = text(f"""
+            INSERT INTO {table_name} (chunk, embedding, metadata)
+            VALUES (:chunk, :embedding, CAST(:metadata AS JSONB))
+            """)
+
+        print(f"ℹ Inserting {len(rows_to_insert)} new chunks into {table_name}")
+
+        with self.pg_engine.begin() as conn:
+            conn.execute(insert_sql, rows_to_insert)
+
+    def _close_pg_connection(self):
+        """Close PostgreSQL connector/engine resources."""
+        if self.pg_engine is not None:
+            try:
+                self.pg_engine.dispose()
+            except Exception as e:
+                print(f"⚠️ Error disposing PG engine: {e}")
+            finally:
+                self.pg_engine = None
+
+        if self.pg_connector is not None:
+            try:
+                self.pg_connector.close()
+            except Exception as e:
+                print(f"⚠️ Error closing PG connector: {e}")
+            finally:
+                self.pg_connector = None
+    
+    def _resolve_path(self, file_path: str) -> str:
+        """Resolve relative paths to absolute paths."""
+        path = Path(file_path)
+        
+        # If already absolute, return as is without resolution
+        if path.is_absolute():
+            return str(path)
+        
+        # Make relative paths absolute relative to registry directory (embeddings/)
+        resolved = (self.registry_dir / file_path).resolve()
+        return str(resolved)
+    
+    def _load_data(self, file_path: str) -> Dict[str, Any]:
+        """Load input file."""
+        # Resolve path
+        resolved_path = self._resolve_path(file_path)
+        
+        try:
+            loader = InputFileLoader()
+            data = loader.load_file(resolved_path)
+            print(f"✓ Loaded {len(data)} entries from {Path(resolved_path).name}")
+            return data
+        except Exception as e:
+            print(f"✗ Error loading {resolved_path}: {e}")
+            return {}
+    
+    def _create_preprocessor(self, strategy_id: str, glossary: Dict[str, Any]):
+        """Create preprocessor."""
+        if strategy_id == "graph_based":
+            # Get knowledge graph paths from registry if available
+            kg_config = self.registry.config.get('knowledge_graph', {})
+            views_schema_path = kg_config.get('views_schema_path', 'input/processed_views_reference.json')
+            relationships_path = kg_config.get('relationships_path', 'input/views_relationships_reference.json')
+            output_path = kg_config.get('output_path')
+            
+            # Resolve paths
+            views_schema_path = self._resolve_path(views_schema_path)
+            relationships_path = self._resolve_path(relationships_path)
+            if output_path:
+                output_path = self._resolve_path(output_path)
+            
+            self.preprocessor = GraphPreprocessStrategy(
+                glossary,
+                views_schema_path=views_schema_path,
+                relationships_path=relationships_path
+            )
+            
+            # Auto-build knowledge graph if paths provided
+            if views_schema_path and relationships_path:
+                from model import BuildKnowledgeGraphInput
+                print("Building knowledge graph...")
+                kg_input = BuildKnowledgeGraphInput(
+                    views_schema_path=views_schema_path,
+                    relationships_path=relationships_path,
+                    business_glossary=glossary,
+                    output_path=output_path
+                )
+                kg_result = self.preprocessor.build_knowledge_graph(kg_input)
+                if kg_result.success:
+                    print(f"✓ Knowledge graph built: {kg_result.stats.get('total_nodes', 0)} nodes, {kg_result.stats.get('total_edges', 0)} edges")
+                    if kg_result.graph_path:
+                        print(f"✓ Graph saved to: {kg_result.graph_path}")
+                else:
+                    print(f"✗ Failed to build knowledge graph: {kg_result.stats.get('error')}")
+        elif strategy_id == "semantic":
+            self.preprocessor = SemanticPreprocessStrategy(glossary)
+        elif strategy_id == "hierarchical":
+            self.preprocessor = HierarchicalPreprocessStrategy(glossary)
+        else:
+            raise ValueError(f"Unknown strategy: {strategy_id}")
+        print(f"✓ Created {self.preprocessor.__class__.__name__}")
+    
+    def _create_embedder(self, strategy_id: str, model_name: str, graph=None):
+        """Create embedder with Vertex AI credentials."""
+        if strategy_id == "graph_based":
+            self.embedder = GraphEmbeddingStrategy(
+                model_name=model_name,
+                graph=graph,
+                project_id=self.project_id,
+                location=self.location
+            )
+        elif strategy_id == "semantic":
+            self.embedder = SemanticEmbeddingStrategy(
+                model_name=model_name,
+                project_id=self.project_id,
+                location=self.location
+            )
+        elif strategy_id == "hierarchical":
+            self.embedder = HierarchicalEmbeddingStrategy(
+                model_name=model_name,
+                graph=graph,  # Pass hierarchy tree as graph
+                project_id=self.project_id,
+                location=self.location
+            )
+        else:
+            raise ValueError(f"Unknown strategy: {strategy_id}")
+        print(f"✓ Created {self.embedder.__class__.__name__}")
+    
+    def run_pipeline(self, embedding_id: str, push_to_db: bool = True) -> Dict[str, Any]:
+        """Run pipeline for one embedding.
+        
+        Parameters
+        ----------
+        embedding_id : str
+            The embedding configuration ID from registry.
+        push_to_db : bool
+            If True, push embeddings to pgvector table.
+            If False, save embeddings to pkl file using output_path from YAML.
+        """
+        print(f"\n{'='*60}")
+        print(f"Processing: {embedding_id}")
+        print(f"{'='*60}\n")
+        
+        # Get configuration
+        full_config = self.registry.get_full_embedding_config(embedding_id)
+        if not full_config:
+            raise ValueError(f"Config not found: {embedding_id}")
+        
+        embedding_config = full_config["embedding"]
+        model_config = full_config["model"]
+        strategy_config = full_config["strategy"]
+        
+        print(f"Strategy: {strategy_config.name}")
+        print(f"Model: {model_config.model_name}")
+        print(f"Source: {embedding_config.source_file}")
+        print(f"Vertex AI Project: {self.project_id}\n")
+        
+        # Load data
+        glossary = self._load_data(embedding_config.source_file)
+         
+        if not glossary:
+            print(f"✗ No data loaded, skipping {embedding_id}\n")
+            return {"success": False, "error": "No data loaded"}
+        
+        # Special handling for dataset_schema_graph with graph_based strategy
+        if strategy_config.id == "graph_based" and embedding_id == "dataset_schema_graph":
+            print("\n" + "=" * 65)
+            print("  NL2SQL Graph RAG Embedding Pipeline")
+            print("=" * 65)
+            print(f"  Project:     {self.project_id}")
+            print(f"  Location:    {self.location}")
+            print("=" * 65 + "\n")
+
+            summary = self.run_graph_rag_pipeline(
+                from_json=True,
+                skip_text_embeddings=False,
+                skip_structural_embeddings=False,
+                # When push_to_db is False, we still run the pipeline
+                # but skip actual DB writes and only dump PKL files.
+                skip_pgvector=not push_to_db,
+                embedding_version=None,
+            )
+
+            # Print summary
+            print("\n" + "=" * 65)
+            print("  PIPELINE SUMMARY")
+            print("=" * 65)
+            print(json.dumps(summary, indent=2, default=str))
+            print("=" * 65)
+
+            # Quick status
+            stages = summary.get("stages", {})
+            graph_info = stages.get("build_graph", {})
+            emb_info = stages.get("generate_embeddings", {})
+            store_info = stages.get("store_pgvector", {})
+            db_skipped = store_info.get("db_skipped", False)
+
+            print(f"\n  Graph:       {graph_info.get('nodes', '?')} nodes, {graph_info.get('edges', '?')} edges")
+            print(f"  Text emb:    {emb_info.get('text_embeddings', '?')} vectors (errors: {emb_info.get('text_errors', '?')})")
+            print(f"  Struct emb:  {emb_info.get('structural_embeddings', '?')} vectors (errors: {emb_info.get('structural_errors', '?')})")
+
+            if db_skipped:
+                print("  pgvector:    SKIPPED (PKL only)")
+            else:
+                print(
+                    f"  pgvector:    {'✓' if store_info.get('success') else '✗'} "
+                    f"({store_info.get('nodes', 0)} nodes, {store_info.get('edges', 0)} edges)"
+                )
+
+            print(f"  Total time:  {summary.get('total_duration_s', '?')}s")
+            print()
+
+            # Determine output path based on whether we pushed to DB
+            if db_skipped:
+                output_path = store_info.get("pkl_output_dir") or "output/pgvector"
+            else:
+                output_path = "pgvector://graph_rag"
+
+            # Return in the same format as run_pipeline
+            return {
+                "success": store_info.get("success", True),
+                "embedding_id": embedding_id,
+                "texts_processed": emb_info.get("node_count", 0),
+                "output_path": output_path,
+                "version_id": summary.get("embedding_version"),
+                "checksum": None,
+                "embedding_type": "graph_rag",
+                "dimensions": emb_info.get("text_embeddings", 0)
+            }
+        
+        # Create preprocessor
+        self._create_preprocessor(strategy_config.id, glossary)
+        
+        # Preprocess
+        preprocessed = self.preprocessor.preprocess()
+        graph = None
+        
+        if strategy_config.id == "graph_based":
+            # Build graph for graph-based strategy
+            if embedding_config.source_file.endswith('.csv'):
+                csv_input = CsvToJsonInput(csv_path=self._resolve_path(embedding_config.source_file))
+                json_output = self.preprocessor.create_csv_to_json(csv_input)
+                graph = self.preprocessor.build_graph(json_output)
+            else:
+                # Build graph directly from glossary data
+                from model import CsvToJsonOutput
+                json_output = CsvToJsonOutput(
+                    data=glossary,
+                    row_count=len(glossary),
+                    columns=list(next(iter(glossary.values())).keys()) if glossary else []
+                )
+                graph = self.preprocessor.build_graph(json_output)
+        
+        elif strategy_config.id == "hierarchical":
+            # Build hierarchy tree for hierarchical strategy
+            graph = self.preprocessor.build_hierarchy_tree(preprocessed)
+        
+        # Create embedder with Vertex AI config
+        self._create_embedder(strategy_config.id, model_config.model_name, graph)
+        
+        # Extract texts
+        texts_to_embed = []
+        texts_to_save = []
+        selected_entry_ids = list(glossary.keys())
+        for entry_id in selected_entry_ids:  # Limit for testing
+            embedding_text = self.preprocessor.extract_text_for_embedding(entry_id)
+            if embedding_text:
+                texts_to_embed.append(embedding_text)
+                chunk_text = getattr(self.preprocessor, "chunk_text_by_id", {}).get(entry_id, embedding_text)
+                texts_to_save.append(chunk_text)
+        
+        print(f"✓ Extracted {len(texts_to_embed)} texts\n")
+        
+        # Generate embeddings
+        try:
+            embedding_input = EmbeddingInput(
+                texts=texts_to_embed,
+                model_name=model_config.model_name
+            )
+            embedding_output = self.embedder.embed_text(embedding_input)
+            print(f"✓ Generated {len(embedding_output.embeddings)} embeddings")
+            print(f"  Dimensions: {embedding_output.dimensions}\n")
+            
+            # Check if Node2Vec should be generated (for graph_based strategy only)
+            final_embeddings = embedding_output.embeddings
+            final_dimensions = embedding_output.dimensions
+            embedding_type = "text_only"
+            node2vec_metadata = None
+            
+            if strategy_config.id == "graph_based" and graph:
+                # Check if Node2Vec is enabled at embedding level
+                embedding_node2vec_enabled = embedding_config.__dict__.get('node2vec_enabled', False)
+                node2vec_only = embedding_config.__dict__.get('node2vec_only', False)
+                combine_embeddings = embedding_config.__dict__.get('combine_embeddings', False)
+                
+                # Get strategy-level Node2Vec config
+                strategy_node2vec_config = strategy_config.__dict__.get('node2vec', {})
+                
+                if embedding_node2vec_enabled:
+                    print(f"🔄 Node2Vec embeddings requested...")
+                    try:
+                        # Get Node2Vec parameters
+                        n2v_dims = strategy_node2vec_config.get('dimensions', 64)
+                        walk_length = strategy_node2vec_config.get('walk_length', 30)
+                        num_walks = strategy_node2vec_config.get('num_walks', 200)
+                        p = strategy_node2vec_config.get('p', 1.0)
+                        q = strategy_node2vec_config.get('q', 1.0)
+                        workers = strategy_node2vec_config.get('workers', 4)
+                        
+                        if node2vec_only:
+                            # Generate Node2Vec only (structural embeddings)
+                            node2vec_result = self.embedder.generate_node2vec_embeddings(
+                                dimensions=n2v_dims,
+                                walk_length=walk_length,
+                                num_walks=num_walks,
+                                p=p,
+                                q=q,
+                                workers=workers
+                            )
+                            final_embeddings = node2vec_result['embeddings']
+                            final_dimensions = n2v_dims
+                            embedding_type = "node2vec_only"
+                            node2vec_metadata = node2vec_result.get('metadata', {})
+                            
+                            # Update texts to be node IDs for Node2Vec-only
+                            texts_to_embed = node2vec_result['node_ids']
+                            print(f"✓ Generated Node2Vec embeddings: {final_dimensions} dimensions")
+                            
+                        elif combine_embeddings:
+                            # Generate combined embeddings (text + node2vec)
+                            combined_result = self.embedder.generate_combined_embeddings(
+                                text_embeddings=embedding_output.embeddings,
+                                texts=texts_to_embed,
+                                node2vec_dimensions=n2v_dims
+                            )
+                            final_embeddings = combined_result['embeddings']
+                            final_dimensions = combined_result['dimensions']['total']
+                            embedding_type = "combined"
+                            node2vec_metadata = combined_result.get('node2vec_metadata', {})
+                            print(f"✓ Combined: {combined_result['dimensions']['text']}D text + {combined_result['dimensions']['node2vec']}D structural = {final_dimensions}D total")
+                        
+                        print()
+                        
+                    except ImportError as e:
+                        print(f"⚠️  {e}")
+                        print(f"   Falling back to text-only embeddings\n")
+                    except Exception as e:
+                        print(f"⚠️  Error generating Node2Vec: {e}")
+                        print(f"   Falling back to text-only embeddings\n")
+            
+        except Exception as e:
+            print(f"✗ Error generating embeddings: {e}\n")
+            return {"success": False, "error": str(e)}
+        
+        # Save embeddings input object (used for DB push)
+        output_path = self._resolve_path(embedding_config.output_path)
+        
+        # Calculate checksum if versioning enabled
+        checksum = None
+        if self.version_manager:
+            checksum = self.version_manager.calculate_checksum(final_embeddings)
+        
+        table_name = getattr(embedding_config, "pg_tablename", None)
+        if not table_name:
+            raise ValueError(f"pg_tablename missing for embedding_id={embedding_id}")
+
+        db_output_ref = f"pgvector://{table_name}"
+
+        save_input = SaveEmbeddingsInput(
+            embeddings=final_embeddings,
+            texts=texts_to_save,
+            output_path=db_output_ref,
+            metadata={
+                "embedding_id": embedding_id,
+                "strategy": strategy_config.id,
+                "project_id": self.project_id,
+                "checksum": checksum,
+                "embedding_type": embedding_type,
+                "node2vec_metadata": node2vec_metadata
+            }
+        )
+        
+        # save_output = self.embedder.save_embeddings(save_input)
+        # print(f"✓ Saved to {save_output.saved_path}")
+
+        # Determine final output path based on push_to_db flag
+        final_output_path = db_output_ref
+        
+        if push_to_db:
+            self._push_to_pgvector(
+                table_name=table_name,
+                save_input=save_input,
+                embedding_dimension=final_dimensions
+            )
+            print(f"✓ Pushed to {db_output_ref}")
+        else:
+            # Save to pkl file with same structure as database table
+            import pickle
+            from datetime import datetime
+            
+            pkl_output_path = output_path if output_path.endswith('.pkl') else output_path + '.pkl'
+            created_at = datetime.now().isoformat()
+            
+            # Build rows matching table structure: chunk, embedding, metadata, created_at
+            pkl_rows = []
+            for i in range(len(texts_to_save)):
+                row_meta = dict(save_input.metadata) if isinstance(save_input.metadata, dict) else {}
+                row_meta["row_index"] = i
+                pkl_rows.append({
+                    "chunk": texts_to_save[i] if i < len(texts_to_save) else "",
+                    "embedding": final_embeddings[i] if i < len(final_embeddings) else [],
+                    "metadata": row_meta,
+                    "created_at": created_at
+                })
+            
+            with open(pkl_output_path, 'wb') as f:
+                pickle.dump(pkl_rows, f)
+            print(f"✓ Saved {len(pkl_rows)} embeddings to {pkl_output_path}")
+            final_output_path = pkl_output_path
+        
+        # Register version if enabled
+        if self.version_manager:
+            version_id = self.version_manager.register_version(
+                embedding_id=embedding_id,
+                output_path=db_output_ref,
+                checksum=checksum,
+                metadata={
+                    "strategy": strategy_config.id,
+                    "model": model_config.model_name,
+                    "texts_count": len(texts_to_embed),
+                    "dimensions": final_dimensions,
+                    "embedding_type": embedding_type
+                }
+            )
+            print(f"✓ Registered as {version_id}")
+        
+        print()
+        
+        return {
+            "success": True,
+            "embedding_id": embedding_id,
+            "texts_processed": len(texts_to_embed),
+            "output_path": final_output_path,
+            "version_id": version_id if self.version_manager else None,
+            "checksum": checksum,
+            "embedding_type": embedding_type,
+            "dimensions": final_dimensions
+        }
+    
+    def run_graph_rag_pipeline(
+        self,
+        from_json: bool = True,
+        skip_text_embeddings: bool = False,
+        skip_structural_embeddings: bool = False,
+        skip_pgvector: bool = False,
+        embedding_version: str = None,
+    ) -> Dict[str, Any]:
+        """
+        Run the Graph RAG embedding pipeline (text + structural).
+        
+        This is the recommended way to generate embeddings for the
+        knowledge graph.  It produces:
+          - Text embeddings (Vertex AI 768-D, task_type=RETRIEVAL_DOCUMENT)
+          - Structural embeddings (Node2Vec 64-D, L2-normalised)
+        
+        Text and structural embeddings are kept SEPARATE (no concatenation)
+        following industry best practice.  The retrieval layer should
+        search each independently and fuse via RRF or weighted scores.
+        
+        Parameters
+        ----------
+        from_json : bool
+            Load graph from JSON instead of rebuilding.
+        skip_text_embeddings : bool
+            Skip Vertex AI text embeddings (for offline testing).
+        skip_structural_embeddings : bool
+            Skip Node2Vec structural embeddings.
+        skip_pgvector : bool
+            Skip storing in pgvector (for local testing).
+        embedding_version : str, optional
+            Version tag for this run.
+            
+        Returns
+        -------
+        Dict with pipeline summary.
+        """
+        import json
+        import time
+        from datetime import datetime
+        import networkx as nx
+        from model import GenerateEmbeddingsInput, StorePgVectorInput
+        
+        logger.info("=" * 60)
+        logger.info("Running Graph RAG Embedding Pipeline")
+        logger.info("=" * 60)
+        
+        total_start = time.time()
+        embedding_version = embedding_version or datetime.now().strftime("%Y%m%d_%H%M%S")
+        summary: Dict[str, Any] = {
+            "embedding_version": embedding_version,
+            "stages": {},
+        }
+        
+        # ==============================================================
+        # Stage 1: Load / Build Knowledge Graph
+        # ==============================================================
+        kg_config = self.registry.config.get('knowledge_graph', {})
+        graph_json_path = self._resolve_path(
+            kg_config.get('output_path', 'output/knowledge_graph.json')
+        )
+        
+        t0 = time.time()
+        if from_json:
+            logger.info("STAGE 1: Loading graph from %s ...", graph_json_path)
+            with open(graph_json_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            graph = nx.node_link_graph(
+                data, directed=True, multigraph=True
+            )
+            logger.info(
+                "Loaded graph: %d nodes, %d edges.",
+                graph.number_of_nodes(), graph.number_of_edges(),
+            )
+        else:
+            logger.info("STAGE 1: Building graph from source files...")
+            views_schema_path = self._resolve_path(
+                kg_config.get('views_schema_path', 'input/processed_views_reference.json')
+            )
+            relationships_path = self._resolve_path(
+                kg_config.get('relationships_path', 'input/views_relationships_reference.json')
+            )
+            from knowledge_graph_builder import KnowledgeGraphBuilder
+            builder = KnowledgeGraphBuilder(
+                views_schema_path=views_schema_path,
+                relationships_path=relationships_path,
+            )
+            graph = builder.build()
+            logger.info(
+                "Built graph: %d nodes, %d edges.",
+                graph.number_of_nodes(), graph.number_of_edges(),
+            )
+        
+        summary["stages"]["build_graph"] = {
+            "nodes": graph.number_of_nodes(),
+            "edges": graph.number_of_edges(),
+            "duration_s": round(time.time() - t0, 2),
+        }
+        
+        # ==============================================================
+        # Stage 2: Generate Embeddings
+        # ==============================================================
+        t0 = time.time()
+        logger.info("STAGE 2: Generating embeddings (version=%s)...", embedding_version)
+        
+        self._create_embedder("graph_based", "text-embedding-005", graph)
+        
+        emb_input = GenerateEmbeddingsInput(
+            skip_text=skip_text_embeddings,
+            skip_structural=skip_structural_embeddings,
+            embedding_version=embedding_version,
+        )
+        emb_result = self.embedder.generate_graph_rag_embeddings(emb_input)
+        
+        summary["stages"]["generate_embeddings"] = {
+            "node_count": emb_result.node_count,
+            "text_embeddings": len(emb_result.text_embeddings),
+            "structural_embeddings": len(emb_result.structural_embeddings),
+            "text_errors": emb_result.text_errors,
+            "structural_errors": emb_result.structural_errors,
+            "duration_s": round(time.time() - t0, 2),
+        }
+        
+        # ==============================================================
+        # Stage 3: Store in pgvector / PKL
+        # ==============================================================
+        t0 = time.time()
+        logger.info("STAGE 3: Store embeddings (skip_pgvector=%s)...", skip_pgvector)
+
+        # Resolve PKL base directory from YAML (graph_rag.pgvector.pkl_output_dir), if provided
+        graph_rag_cfg = self.registry.config.get("graph_rag", {})
+        pgvector_cfg = graph_rag_cfg.get("pgvector", {})
+        pkl_output_dir_cfg = pgvector_cfg.get("pkl_output_dir")
+        pkl_output_dir = self._resolve_path(pkl_output_dir_cfg) if pkl_output_dir_cfg else None
+
+        # Always call store_embeddings_in_pgvector; control DB vs PKL via push_to_db
+        store_input = StorePgVectorInput(
+            text_embeddings=emb_result.text_embeddings,
+            structural_embeddings=emb_result.structural_embeddings,
+            embedding_version=embedding_version,
+            text_model=emb_result.text_model,
+            structural_model=emb_result.structural_model,
+            text_dimension=emb_result.text_dimension,
+            structural_dimension=emb_result.structural_dimension,
+            push_to_db=not skip_pgvector,
+            pkl_output_dir=pkl_output_dir,
+        )
+        store_result = self.embedder.store_embeddings_in_pgvector(store_input)
+
+        stage3 = {
+            "success": store_result.success,
+            "nodes": store_result.node_count,
+            "edges": store_result.edge_count,
+            "text_embeddings": store_result.text_embedding_count,
+            "structural_embeddings": store_result.structural_embedding_count,
+            "duration_s": round(time.time() - t0, 2),
+        }
+        if skip_pgvector:
+            stage3["db_skipped"] = True
+            stage3["pkl_output_dir"] = store_result.pkl_output_dir
+            stage3["pkl_files"] = store_result.pkl_files
+
+        summary["stages"]["store_pgvector"] = stage3
+        
+        summary["total_duration_s"] = round(time.time() - total_start, 2)
+        
+        logger.info("=" * 60)
+        logger.info("PIPELINE COMPLETE (version=%s)", embedding_version)
+        logger.info("=" * 60)
+        logger.info(json.dumps(summary, indent=2, default=str))
+        
+        return summary
+    
+    def run_all_embeddings(self) -> Dict[str, Dict[str, Any]]:
+        """Run pipeline for all embeddings."""
+        results = {}
+        embeddings = self.registry.list_embeddings()
+        
+        print(f"\nRegistry directory: {self.registry_dir}")
+        print(f"\nProcessing {len(embeddings)} embeddings\n")
+        
+        try:
+            for embedding in embeddings:
+                try:
+                    result = self.run_pipeline(embedding.file_id, push_to_db=True)
+                    results[embedding.file_id] = result
+                except Exception as e:
+                    print(f"✗ Error processing {embedding.file_id}: {e}\n")
+                    results[embedding.file_id] = {"success": False, "error": str(e)}
+        finally:
+            self._close_pg_connection()
+
+        return results
+
+
+def main():
+    """Main entry point."""
+    pipeline = EmbeddingPipeline()
+    results = pipeline.run_all_embeddings()
+    
+    print("\n" + "="*60)
+    print("Summary")
+    print("="*60)
+    for emb_id, result in results.items():
+        status = "✓" if result.get("success") else "✗"
+        emb_type = result.get("embedding_type", "unknown")
+        dims = result.get("dimensions", "?")
+        path_or_error = result.get('output_path', result.get('error'))
+        print(f"{status} {emb_id} ({emb_type}, {dims}D): {path_or_error}")
+
+
+if __name__ == "__main__":
+    main()
