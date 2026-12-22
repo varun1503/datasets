@@ -1,8 +1,93 @@
-agentic ai matrics -
- 1) Routing accuracy
-2)False escalation rate
-3)Under-escalation rate 
- 
-4) Plan completeness ,5)Dependency ordering,6)Step efficiency
- 
-component level ->nlsql,websearch , analysis 
+Requested chat rename
+Completed with input: {
+  "title": "Agentic AI evaluation design",
+  "automatic": true
+}
+
+Ask User
+Completed with input: {
+  "message": "I can help create a description for an agentic AI evaluation tool. I need a little clarification first.",
+  "requestedSchema": {
+    "properties": {
+      "deliverable": {
+        "type": "string",
+        "title": "What would you like me to create?",
+        "oneOf": [
+          {
+            "const": "figma",
+            "title": "A Figma design prompt or UI description"
+          },
+          {
+            "const": "integration",
+            "title": "An external-tool integration description"
+          },
+          {
+            "const": "implementation",
+            "title": "An implementation in the current project"
+          }
+        ]
+      },
+      "context": {
+        "type": "string",
+        "title": "What does “current window integration” refer to?",
+        "description": "Share the relevant screen, project path, or a brief description of how the new evaluation should integrate."
+      }
+    }
+  }
+}
+
+I’ll review the existing screen and use it to shape a Figma prompt for the new evaluation experience.
+
+Ran terminal command: wc -l src/data_assistant/api/preview_assets/connected.js; ls -la src/data_assistant/api/preview_assets
+Tool execution failed with exit code 2
+
+Find files matching `**/*evaluation*`
+
+Ran terminal command: wc -l /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/src/data_assistant/api/preview_assets/connected.js /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/docs/evaluation_plan.md; ls -la /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/src/data_assistant/api/preview_assets
+
+Read 
+Completed with input: {
+  "path": "/home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/docs/evaluation_plan.md"
+}
+
+Search for `[Ee]val|[Ii]ngest|agent|navigation|sidebar|<title|<h[1-4]`
+
+Read 
+Completed with input: {
+  "path": "/home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/src/data_assistant/api/preview_assets/connected.html"
+}
+
+Read , lines 1 to 180
+Completed with input: {
+  "path": "/home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/src/data_assistant/api/preview_assets/connected.css",
+  "view_range": [
+    1,
+    180
+  ]
+}
+
+Read , lines 370 to 618
+Completed with input: {
+  "path": "/home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/src/data_assistant/api/preview_assets/connected.js",
+  "view_range": [
+    370,
+    618
+  ]
+}
+
+Use this prompt in Figma AI or another design tool:
+
+> Design an **Agentic AI Evaluation** screen integrated into the existing SKU Intelligence application. Add it as a third top navigation tab beside **Investigation** and **File ingestion**, opening in the same window.
+>
+> Match the existing interface: Honeywell branding, light blue background, white rounded panels, blue buttons, compact tables, and clear status badges.
+>
+> Include:
+> - **Evaluation setup:** select an agent, test dataset, evaluation criteria, and run configuration.
+> - **Run dashboard:** show run status, progress, pass/fail summary, and execution time.
+> - **Results table:** list test questions, expected and actual outcomes, scores, and review status.
+> - **Run details:** show the agent’s steps, tool calls, evidence, and reasons for failures.
+> - **History:** filter and compare previous evaluation runs.
+>
+> Design loading, empty, error, and completed states. Make the interface responsive and accessible. Use sample data clearly marked as illustrative.
+
+The existing `connected.js` already supports **file-ingestion evaluation**; the agent evaluation above is a proposed new experience, not an existing feature.
