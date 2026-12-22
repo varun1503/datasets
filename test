@@ -1,7 +1,67 @@
-1. **The database can protect your data.** A primary key blocks duplicate roles, and a `CHECK` or foreign key blocks invalid ones. With a list, enforcing this takes custom constraints or triggers, especially for duplicates.
+I'll check the current Stage 1 code so the plan matches what's built.
 
-2. **Changes are safer.** Granting a role is one `INSERT` and revoking is one `DELETE`, each touching only that role. With a list, you rewrite the same row, so app code that reads, edits and writes it back can silently lose another admin's change.
+Ran terminal command: cd /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE && git status --short | head; find src tests config data deploy -path '*/__pycache__' -prune -o -type f -print | grep -iE 'ingest|alembic|migrat|eval|golden|embed' | head -60; ls src/data_assistant; ls data data/*
 
-3. **Querying by role is simple.** "Who are the admins?" is just `WHERE user_role = 'admin'`, using a normal index. A list needs array operators and a special index, such as GIN in Postgres.
+Read 
+Completed with input: {
+  "path": "/home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/docs/ingestion_plan.md"
+}
 
-The cost is that fetching a user's roles returns several rows, but one `array_agg(user_role)` gives your API the list.
+Ran terminal command: cd /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/src/data_assistant/ingestion && wc -l *.py migrations/versions/*.py && cat pipeline.py && cat file_versions.py | head -150
+
+Ran terminal command: cd /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE && cat config/embedding_registry.yaml; cat src/data_assistant/ingestion/migrations/versions/0001_baseline.py; sed -n 1,80p src/data_assistant/ingestion/service.py
+
+Ran terminal command: cd /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/src/data_assistant/ingestion && grep -n "def \|^class \|^[A-Z_]* = " pipeline.py file_versions.py schema.py embedding_base.py semantic_embedding_strategy.py
+
+Ran terminal command: cd /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE && grep -n "^## \|^### " docs/ingestion_plan.md | head -40; head -c 1500 data/ingestion/input/business_glossary_07102026.py; grep -n "ingestion\|eval" README.md | head -20
+
+Ran terminal command: cd /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/src/data_assistant/ingestion && sed -n 87,225p pipeline.py; sed -n 275,448p pipeline.py
+
+Ran terminal command: cd /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE && sed -n 159,222p docs/ingestion_plan.md; sed -n 60,118p src/data_assistant/ingestion/file_versions.py
+
+Ran terminal command: cd /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/src/data_assistant/ingestion && grep -n "chunk_text_by_id\|def extract_text_for_embedding\|def preprocess\|entry_id" semantic_preprocess_strategy.py | head -30; sed -n 60,118p semantic_embedding_strategy.py; grep -n "evaluate\|golden" ../../../pyproject.toml | head; ls ../../../tests/integration | head -30
+
+# Stage 2 evaluation plan
+
+I haven't changed any code yet. This plan assumes Stage 1 stays as built.
+
+## What the code tells me
+- **No staging swap is needed.** A version's rows are tagged in `metadata.versions` and never deleted. The candidate and the current version can both be searched in the same table with `metadata->'versions' @> '["vN"]'`.
+- **Score the baseline live.** Re-scoring the current version on the same golden set removes the "stored baseline vs changed golden set" problem. It costs almost nothing because the query embeddings are shared. This changes §3 and §5 of `evaluation_plan.md`, which I'll update.
+- **Evaluation fits inside `run_pipeline`.** The flow today is embed, then push, then register as current immediately. Evaluation goes between embed and push (integrity gates) and between push and register (retrieval scoring and the decision) in `pipeline.py`.
+- **Golden sets can't be matched to hits yet.** Row metadata has `row_index` and `versions` but no record key, so a hit can't be compared with a golden "expected" record.
+- **Only 2 of the 5 registered source files exist locally.** They are the glossary and the mapping rules.
+
+## Steps
+| # | Step | Verify |
+|---|---|---|
+| 1 | Alembic `0002`: add nullable `eval_metrics JSONB`, `decision TEXT` and `evaluated_at TIMESTAMPTZ` to `file_versions`. A FAIL is stored as status `rejected`. The integrity result and evaluator version go inside `eval_metrics`, so there are fewer columns than the old doc proposed. | Upgrade works on a fresh and an existing DB. |
+| 2 | Add `record_key` to each row's metadata on push. `_tag_version` backfills it on rows that are kept. | Existing rows get a key after one forced re-ingest. |
+| 3 | New `ingestion/evaluation.py`, with four parts. | Unit tests. |
+| | – P0 `check_integrity`: chunk count equals embedding count, dimension matches the model, no NaN or Infinity, keys unique, text non-empty. | |
+| | – `load_golden(file_id)`: reads `config/golden/<file_id>.json` and records its sha256. | |
+| | – `score`: embeds the queries once with the same embedder and rate limit, then does a cosine search limited to one version's rows. It computes Recall@5, Recall@10, nDCG@10, MRR and latency, per query and in total. | |
+| | – `decide`: PASS needs P0 passing, every metric at or above baseline minus tolerance, and the floors met. A first version is checked against floors only. | |
+| 4 | Wire it into the pipeline. A P0 failure means no push and a `failed` version. After the push, score the candidate and the current baseline. PASS registers the version as current. FAIL registers it as `rejected` and leaves the current version alone. Add an "Evaluating" step to the progress bar. | Integration tests on real pgvector with a fake embedder. |
+| 5 | API: `eval_metrics` and `decision` on the version rows. New `POST …/versions/{n}/evaluate` re-scores stored rows with the same access check. Rollback refuses `rejected` versions. | 401, 403, 404 and 409 tests. |
+| 6 | UI: decision badge and metric columns in the versions table, with an expandable golden query × metric matrix (candidate vs baseline) for the slides. | Browser check. |
+| 7 | Draft golden sets for the 2 local files with a generator script (like `tests/golden/generate_*`), saved as `config/golden/*.json` for the owner to review. | Reviewed by the owner. |
+| 8 | Update `evaluation_plan.md`, `ingestion_plan.md` and `README.md`. Then run ruff and the full suite. Last, do one real Vertex run on the 2 files, which was the one thing not verified in Stage 1. | All green. |
+
+## Tests that prove it
+- A broken vector (wrong dimension or NaN) is FAIL, nothing is pushed, and the previous version is still current.
+- A Recall@10 drop below baseline minus tolerance is FAIL, and the matrix shows which queries regressed.
+- A good version is PASS, becomes current, and has its metrics stored.
+- Rollback restores the earlier version and its metrics are unchanged.
+- A user outside the access table gets 403 on the new endpoint.
+
+## Defaults I'll use unless you change them
+- **No staging-table swap.** The row tags already do this job.
+- **Thresholds:** tolerance 2 points, floors Recall@10 ≥ 0.90 and MRR ≥ 0.70, in an `evaluation:` block in `embedding_registry.yaml`. Drafted golden sets are easy, so I expect to tune the floors after the first real numbers.
+- **A file with no golden set:** P0 only, and it is promoted as today.
+- **Evaluation runs synchronously** inside the ingestion run. It adds a few Vertex calls.
+- **Privilege:** same "may ingest" group for evaluate and rollback. The `role` column stays unused.
+- **Query embedding:** the same call as the documents, with no task type. This repo has no retriever to copy, so please tell me if production embeds queries differently.
+- **Reader filter, out of scope:** readers must filter on the current version. Nothing in this repo reads the vector tables yet, so unfiltered readers would still see rows from rejected versions.
+
+Say "go" to start at step 1, or tell me what to change.
