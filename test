@@ -1,666 +1,90 @@
-I would restructure the original proposal into a proper production implementation plan rather than simply adding more checks to the existing eight steps.
-
-My objective would be to build a version-controlled ingestion pipeline with automated quality evaluation, regression detection, safe promotion, and rollback.
-
-I would keep your existing Stage 1 architecture, PostgreSQL, pgvector, FastAPI, Alembic, and embedding registry. I would avoid unnecessary infrastructure or additional tables.
-
-### Stage 2 — Production-ready ingestion and evaluation architecture
-
-Recommended architectureImplementation plan
-
-### 1\. Target architecture
-
-The proposed pipeline should work like this:
-
-```mermaid
-
-flowchart TD
-    A[Upload New File] --> B[Create Version V2]
-    B --> C[Extract and Preprocess]
-    C --> D[Chunking]
-    D --> E[Generate Embeddings]
-    E --> F[P0 Integrity Validation]
-
-    F -->|Fail| X[Mark Failed]
-    F -->|Pass| G[Insert Candidate Vectors]
-
-    G --> H[Retrieval Evaluation]
-    H --> I[Load Golden Dataset]
-    H --> J[Retrieve Candidate Results]
-    H --> K[Retrieve Current Baseline]
-
-    I --> L[Metric Calculation]
-    J --> L
-    K --> L
-
-    L --> M[Regression and Threshold Evaluation]
-    M --> N{Decision Engine}
-
-    N -->|PASS| O[Atomic Promotion]
-    N -->|FAIL| P[Reject Candidate]
-    N -->|ERROR| Q[Evaluation Failed / Retry]
-
-    O --> R[Readers Access New Version]
-    P --> S[Readers Continue on Previous Version]
-    Q --> S
-```
-
-Core principle: Candidate ingestion, quality evaluation, and version promotion must be separate operations. A successful embedding operation must never automatically mean a successful production release.
-
-### 2\. Database improvements
-
-I would retain your existing `file_versions` table and vector table.
-
-No staging table is required.
-
-### A. Modify file_versions
-
-Add these fields through Alembic migration `0002`.
-
-| Column                | Type        | Purpose                          |
-| --------------------- | ----------- | -------------------------------- |
-| eval_metrics          | JSONB       | Evaluation results               |
-| decision              | TEXT        | PASS / FAIL / ERROR              |
-| evaluated_at          | TIMESTAMPTZ | Evaluation completion            |
-| evaluator_version     | TEXT        | Evaluator implementation version |
-| golden_set_hash       | TEXT        | Golden dataset identity          |
-| embedding_config_hash | TEXT        | Embedding configuration identity |
-
-Also ensure the existing version status can represent the following lifecycle.
-
-| Status            | Meaning                                   |
-| ----------------- | ----------------------------------------- |
-| created           | Version registered                        |
-| processing        | Extraction and embedding                  |
-| indexed           | Candidate vectors inserted                |
-| evaluating        | Evaluation in progress                    |
-| current           | Active production version                 |
-| rejected          | Quality evaluation failed                 |
-| failed            | Ingestion integrity or processing failure |
-| evaluation_failed | Evaluation infrastructure failed          |
-
-Use the existing status field if it supports these states; otherwise, migrate it safely.
-
-Do not confuse `rejected` with `evaluation_failed`. A timeout is not a quality failure.
-
-### B. Add identifiers to vector metadata
-
-This is a critical improvement.
-
-```json
-{
-  "file_id": "F001",
-  "file_version_id": "V002",
-  "record_key": "SKU001",
-  "chunk_id": "SKU001_CHUNK_01",
-  "chunk_index": 0,
-  "versions": ["V002"]
-}
-```
-
-Three identifiers serve different purposes:
-
-* `record_key`: identifies the original business record.
-
-* `chunk_id`: uniquely identifies a chunk.
-
-* `file_version_id`: identifies the specific ingestion version.
-
-Do not enforce uniqueness on `record_key` because one business record can generate multiple chunks.
-
-### C. Current-version pointer
-
-Ensure there is one authoritative current-version reference per file.
-
-If the existing schema already provides this, reuse it. Otherwise, introduce a current-version pointer in the file metadata table.
-
-Promotion must update this pointer atomically.
-
-### 3\. Evaluation engine — Separate responsibilities
-
-I would not put all evaluation logic into one large `evaluation.py` file.
-
-Use a modular structure:
-
-```text
-ingestion/
-    evaluation/
-        __init__.py
-        integrity.py
-        golden_dataset.py
-        retrieval.py
-        metrics.py
-        regression.py
-        decision.py
-        evaluator.py
-```
-
-Responsibilities:
-
-| Module            | Responsibility                          |
-| ----------------- | --------------------------------------- |
-| integrity.py      | Validate chunks and embeddings          |
-| golden_dataset.py | Load and validate golden datasets       |
-| retrieval.py      | Retrieve candidate and baseline results |
-| metrics.py        | Calculate evaluation metrics            |
-| regression.py     | Compare baseline vs candidate           |
-| decision.py       | PASS / FAIL / ERROR                     |
-| evaluator.py      | Orchestrate evaluation                  |
-
-### Phase A: Integrity evaluation (P0)
-
-Execute before pushing vectors.
-
-Checks:
-
-* Chunk count matches embedding count.
-
-* Embedding dimension matches model configuration.
-
-* No NaN or Infinity.
-
-* No empty embedding vectors.
-
-* No empty chunk text.
-
-* No duplicate chunk IDs.
-
-* Required metadata exists.
-
-* Record keys are valid.
-
-* All embedding vectors have the expected dimension.
-
-Any integrity failure must prevent vector insertion.
-
-### Phase B: Retrieval evaluation (P1)
-
-Execute after candidate vectors are inserted.
-
-Evaluate:
-
-* Recall@5
-
-* Recall@10
-
-* MRR
-
-* nDCG@10
-
-* Latency p50
-
-* Latency p95
-
-Use the same retrieval configuration for candidate and baseline wherever comparable.
-
-Important improvement: If candidate and baseline use different embedding models or preprocessing configurations, generate compatible query embeddings separately for each version. Never compare results using an incompatible query vector.
-
-### Phase C: Regression evaluation
-
-Compare candidate against the currently active baseline.
-
-Example:
-
-| Metric      | Baseline | Candidate | Result |
-| ----------- | -------- | --------- | ------ |
-| Recall@5    | 0.90     | 0.92      | Pass   |
-| Recall@10   | 0.95     | 0.94      | Pass   |
-| MRR         | 0.82     | 0.79      | Review |
-| nDCG@10     | 0.91     | 0.76      | Fail   |
-| Latency p95 | 400 ms   | 520 ms    | Review |
-
-Don't use one generic tolerance for all metrics.
-
-Configure independent tolerances and absolute floors.
-
-### 4\. Golden dataset improvements
-
-This is one area where I would invest more effort.
-
-Your golden dataset should not just contain sample questions. It must contain expected relevant records and their relevance judgments.
-
-Example:
-
-```json
-{
-  "file_id": "F001",
-  "dataset_version": "1.0",
-  "queries": [
-    {
-      "query_id": "Q001",
-      "query": "Find alternative suppliers for SKU001",
-      "relevant_records": [
-        {
-          "record_key": "SKU001",
-          "relevance": 3
-        },
-        {
-          "record_key": "SKU002",
-          "relevance": 2
-        }
-      ]
-    }
+Read , lines 1 to 200
+Completed with input: {
+  "path": "/home/h689454/.vscode-server/data/agentSessionData/7e398b04-e186-4ed2-87f4-0376950c25b6/attachments/e6b16532-e4d2-4d27-9ec9-d2787277285d/Pasted text #1.txt",
+  "view_range": [
+    1,
+    200
   ]
 }
-```
 
-Use graded relevance for nDCG.
-
-Important rules:
-
-* Golden datasets must be version controlled.
-
-* Store SHA256 hashes.
-
-* The business owner must review generated golden datasets.
-
-* Include normal, edge-case, and ambiguous queries.
-
-* Track the number of valid evaluation queries.
-
-* Never silently change golden data between baseline and candidate evaluations.
-
-My recommendation: Generate initial golden datasets for your two available source files, then get domain-owner approval before using them for production promotion.
-
-### 5\. Decision engine
-
-I would make the decision engine deterministic and configuration-driven.
-
-Example configuration:
-
-```yaml
-evaluation:
-  enabled: true
-
-  metrics:
-    recall_at_5:
-      floor: 0.80
-      tolerance: 0.02
-
-    recall_at_10:
-      floor: 0.90
-      tolerance: 0.02
-
-    mrr:
-      floor: 0.70
-      tolerance: 0.02
-
-    ndcg_at_10:
-      floor: 0.80
-      tolerance: 0.03
-
-  latency:
-    p95_max_ms: 1000
-
-  minimum_valid_queries: 20
-
-  failure_policy:
-    retry_count: 3
-    allow_promotion_without_golden: false
-```
-
-These are proposed starting values, not validated thresholds. Tune them using actual Vertex and pgvector evaluation results.
-
-Decision logic:
-
-```mermaid
-
-flowchart TD
-    A[Evaluation Results] --> B{Integrity Passed?}
-    B -->|No| C[FAIL]
-    B -->|Yes| D{Golden Set Available?}
-    D -->|No| E[Manual Approval Required]
-    D -->|Yes| F{Minimum Queries Met?}
-    F -->|No| E
-    F -->|Yes| G{Absolute Floors Met?}
-    G -->|No| H[REJECT]
-    G -->|Yes| I{Regression Tolerances Met?}
-    I -->|No| H
-    I -->|Yes| J{Latency Limit Met?}
-    J -->|No| H
-    J -->|Yes| K[PASS]
-```
-
-I would specifically change one default in the original proposal:
-
-A file without a golden dataset should not automatically be promoted as quality-validated.
-
-Allow ingestion and indexing, but require manual approval or an explicit integrity-only promotion policy.
-
-### 6\. Pipeline orchestration — Most important implementation change
-
-Modify `run_pipeline()` to follow this sequence:
-
-| Order | Operation                | Failure behaviour                           |
-| ----- | ------------------------ | ------------------------------------------- |
-| 1     | Create version           | Stop                                        |
-| 2     | Extract source           | Failed                                      |
-| 3     | Preprocess and chunk     | Failed                                      |
-| 4     | Generate embeddings      | Failed                                      |
-| 5     | P0 validation            | Failed, no push                             |
-| 6     | Insert candidate vectors | Retry or cleanup                            |
-| 7     | Retrieval evaluation     | Retry on infrastructure error               |
-| 8     | Baseline comparison      | Evaluation failed if unavailable            |
-| 9     | Decision engine          | Rejected or approved                        |
-| 10    | Atomic promotion         | Existing version remains current on failure |
-
-### Add three production mechanisms
-
-A. Idempotency
-
-If the same ingestion request runs twice, don't create duplicate vectors or conflicting versions.
-
-B. Concurrency protection
-
-If two users ingest the same file simultaneously, only one should be able to promote at a time.
-
-Use a database lock or equivalent concurrency control scoped to the file.
-
-C. Atomic promotion
-
-Promotion should be a single database transaction:
-
-* Verify candidate evaluation passed.
-
-* Verify the baseline is still the expected current version.
-
-* Update the current-version pointer.
-
-* Update version statuses.
-
-* Commit.
-
-If anything fails, roll back the transaction.
-
-This prevents a partially promoted version.
-
-### 7\. API improvements
-
-I would retain the existing FastAPI architecture.
-
-Add or modify the following endpoints:
-
-| Endpoint                                | Purpose                     |
-| --------------------------------------- | --------------------------- |
-| POST /files/{id}/versions/{n}/evaluate  | Run or retry evaluation     |
-| GET /files/{id}/versions/{n}/evaluation | Get detailed metrics        |
-| GET /files/{id}/versions/compare        | Compare versions            |
-| POST /files/{id}/versions/{n}/promote   | Promote an approved version |
-| POST /files/{id}/versions/{n}/rollback  | Restore an earlier version  |
-
-One important change: Separate evaluation from promotion at the API level, even if automated evaluation triggers promotion internally.
-
-Enforce backend permissions for:
-
-* Ingestion
-
-* Evaluation
-
-* Promotion
-
-* Rollback
-
-* Viewing evaluation results
-
-Do not rely on frontend permissions.
-
-### 8\. UI improvements
-
-I would make the version history useful for debugging, not just displaying PASS or FAIL.
-
-Example: Ingestion version history
-
-Version V1
-
-Current
-
-Previous production version
-
-Version V2
-
-Approved
-
-| Metric      | Baseline | Candidate |
-| ----------- | -------- | --------- |
-| Recall@10   | 0.92     | 0.95      |
-| MRR         | 0.78     | 0.82      |
-| nDCG@10     | 0.84     | 0.88      |
-| p95 latency | 450 ms   | 480 ms    |
-
-Version V3
-
-Rejected
-
-Reason: nDCG regression exceeded tolerance.
-
-Detailed evaluation view
-
-* Query-level results
-
-* Expected records vs retrieved records
-
-* Missing relevant records
-
-* Regression details
-
-* Embedding configuration
-
-* Golden dataset version
-
-* Evaluation duration and cost
-
-This will make the evaluation dashboard valuable during debugging and architecture reviews.
-
-### 9\. Final implementation roadmap
-
-I would execute this in six phases.
-
-* Phase 1 — Database and version management
-
-    * Alembic migration.
-
-    * Version lifecycle.
-
-    * Record and chunk identifiers.
-
-    * Current-version pointer.
-
-    * Database constraints.
-
-* Phase 2 — Evaluation framework
-
-    * Integrity evaluator.
-
-    * Golden dataset loader.
-
-    * Retrieval evaluator.
-
-    * Metric calculator.
-
-    * Regression evaluator.
-
-    * Decision engine.
-
-* Phase 3 — Pipeline integration
-
-    * Integrate evaluation into `run_pipeline`.
-
-    * Candidate version isolation.
-
-    * Retry and idempotency.
-
-    * Atomic promotion.
-
-    * Failure recovery.
-
-* Phase 4 — API and security
-
-    * Evaluation endpoints.
-
-    * Version comparison.
-
-    * Promotion and rollback.
-
-    * Backend authorization.
-
-* Phase 5 — Golden datasets and UI
-
-    * Generate golden datasets.
-
-    * Business-owner validation.
-
-    * Metric dashboard.
-
-    * Query-level regression analysis.
-
-* Phase 6 — Production validation
-
-    * Unit tests.
-
-    * PostgreSQL/pgvector integration tests.
-
-    * Concurrent ingestion tests.
-
-    * Failure recovery tests.
-
-    * Real Vertex run.
-
-    * Performance and cost measurements.
-
-### 10\. Acceptance criteria before merging the PR
-
-I would make these mandatory:
-
-| Test scenario                      | Expected result                          |
-| ---------------------------------- | ---------------------------------------- |
-| Invalid embedding dimension        | No vector insertion                      |
-| NaN embedding                      | Integrity failure                        |
-| Duplicate chunk ID                 | Integrity failure                        |
-| Candidate quality regression       | Rejected                                 |
-| Evaluation API timeout             | Retry, then evaluation_failed            |
-| Two concurrent ingestions          | No conflicting promotion                 |
-| Candidate rejected                 | Previous version remains current         |
-| Promotion transaction fails        | Previous version remains current         |
-| Unauthorized promotion             | 403                                      |
-| Rollback to valid previous version | Previous version restored                |
-| No golden dataset                  | No automatic quality-validated promotion |
-| Reader accesses file               | Only current version retrieved           |
-
-### 11\. What I would change in the original plan
-
-This is my final prioritization.
-
-| Original decision                  | My decision                                                                                                          |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| No staging table                   | Keep                                                                                                                 |
-| One evaluation.py                  | Split into modules                                                                                                   |
-| Record key only                    | Add chunk ID and version ID                                                                                          |
-| Score baseline live                | Keep, with compatible model configurations                                                                           |
-| Generic 2-point tolerance          | Metric-specific tolerances                                                                                           |
-| Evaluation synchronous             | Keep for initial implementation, with strict timeout and retry; move to background jobs if runtime becomes excessive |
-| No golden set = promote            | Change to manual approval                                                                                            |
-| Same permission for all operations | Separate authorization                                                                                               |
-| Reader filtering out of scope      | Make mandatory                                                                                                       |
-| Simple rollback                    | Add atomic promotion and rollback                                                                                    |
-
-### My final recommendation
-
-I would prioritize three things above everything else:
-
-* Data correctness: Ensure the correct chunks, records, and versions are evaluated.
-
-* Evaluation correctness: Ensure baseline and candidate comparisons are scientifically valid.
-
-* Release safety: Ensure rejected or incomplete versions can never become visible to production readers.
-
-The architecture should be designed so that adding new embedding models, chunking strategies, preprocessing methods, or additional source files doesn't require rewriting the evaluation framework.
-
-### Ready-to-use implementation instruction
-
-You can give the following instruction to your coding agent:
-
-# Implementation Directive: Stage 2 — Production-Ready Ingestion Evaluation
-
-Implement Stage 2 using the existing Stage 1 architecture as the foundation.
-
-## Non-negotiable architectural requirements
-
-1. Retain the existing PostgreSQL and pgvector architecture.
-2. Do not introduce a separate staging vector table.
-3. Retain the existing `file_versions` table and extend it through Alembic.
-4. Maintain strict candidate-version isolation.
-5. Introduce separate record, chunk, and file-version identifiers.
-6. Separate integrity evaluation, retrieval evaluation, regression evaluation, and decision logic.
-7. Never automatically promote a candidate following an evaluation infrastructure error.
-8. Promotion must be atomic.
-9. Every reader must retrieve only the authoritative current version.
-10. Preserve existing authentication and authorization behaviour.
-
-## Implementation sequence
-
-**Step 1: Inspect the complete existing implementation.**
-
-Inspect ingestion models, migrations, pipeline, embedding strategies, vector schema, API endpoints, access control, UI, and existing tests. Document the existing behaviour and compatibility constraints before modifying code.
-
-**Step 2: Database migration.**
-
-Extend `file_versions` with evaluation metrics, decision, evaluation timestamp, evaluator version, golden dataset hash, and embedding configuration hash. Reuse existing lifecycle columns wherever possible.
-
-**Step 3: Metadata improvements.**
-
-Add `record_key`, `chunk_id`, and `file_version_id` to vector metadata. Ensure uniqueness is enforced at the chunk level, not the business-record level.
-
-**Step 4: Evaluation framework.**
-
-Implement independent modules for integrity checks, golden dataset loading, retrieval, metrics, regression comparison, and promotion decisions.
-
-**Step 5: Evaluation integration.**
-
-Integrate evaluation into `run_pipeline` between candidate indexing and version promotion. Implement idempotency, retry, timeout handling, concurrency protection, and recovery of incomplete ingestion runs.
-
-**Step 6: Promotion and rollback.**
-
-Implement transactional promotion with baseline-version verification. Ensure readers continue using the old version until promotion commits successfully.
-
-**Step 7: API and authorization.**
-
-Implement evaluation, comparison, promotion, and rollback endpoints. Enforce backend authorization for sensitive operations.
-
-**Step 8: Golden datasets.**
-
-Generate initial golden datasets for the two available source files. Include query IDs, expected relevant business records, relevance grades, dataset versions, and hashes. Require domain-owner review before production use.
-
-**Step 9: UI.**
-
-Display version lifecycle, evaluation metrics, baseline-versus-candidate comparisons, query-level regressions, failure reasons, and evaluation history.
-
-**Step 10: Validation.**
-
-Run unit, integration, concurrency, failure-recovery, authorization, migration, and rollback tests. Execute a real Vertex embedding and retrieval evaluation on the available files.
-
-## Implementation constraints
-
-- Do not rewrite working Stage 1 components unnecessarily.
-- Do not introduce new infrastructure without demonstrating a requirement.
-- Do not silently change existing API contracts.
-- Do not hardcode model configurations or evaluation thresholds.
-- Do not promote versions without passing the configured quality policy.
-- Do not treat evaluation infrastructure failures as quality rejections.
-- Do not claim production readiness based only on mocked tests.
-
-## Deliverables
-
-1. Updated database models and Alembic migration.
-2. Evaluation framework.
-3. Updated ingestion pipeline.
-4. Version promotion and rollback implementation.
-5. API and authorization changes.
-6. Golden datasets and generation scripts.
-7. UI evaluation dashboard.
-8. Unit and integration test coverage.
-9. Updated architecture and implementation documentation.
-10. PR summary containing changed files, migration instructions, test results, known limitations, and performance/cost measurements.
-
-Implement incrementally. After each phase, run the relevant tests and report the results before proceeding to the next phase.
-
-My advice: Give your coding agent this directive, but ask it to implement Phase 1 first and show you the migration, lifecycle design, and reader-isolation changes before proceeding. That will catch the most expensive architectural mistakes early.
+Read , lines 200 to 666
+Completed with input: {
+  "path": "/home/h689454/.vscode-server/data/agentSessionData/7e398b04-e186-4ed2-87f4-0376950c25b6/attachments/e6b16532-e4d2-4d27-9ec9-d2787277285d/Pasted text #1.txt",
+  "view_range": [
+    200,
+    666
+  ]
+}
+
+Ran terminal command: cd /home/h689454/pso-deliverables/HON_SKU_INTELLIGENCE/src/data_assistant/ingestion && sed -n 60,86p pipeline.py; grep -n "EmbeddingPipeline(" -r . ../api | head; grep -n "role" access.py | head
+
+# Review of the pasted plan, and the revised Stage 2 plan
+
+I checked each point of the pasted plan against the code. Latency is removed everywhere: no p50 or p95, no latency floor or limit, no latency column in the matrix, and no performance or cost measurements in the PR summary. I'll also drop "latency" from `eval_metrics` in `evaluation_plan.md` §2.
+
+## What I adopt from the pasted plan
+| Pasted point | Why it holds up |
+|---|---|
+| **A FAIL and an infrastructure error are different** (`rejected` vs `evaluation_failed`) | My plan merged them. A Vertex or DB error must never reject a good version, and it must never promote one. |
+| **Per-metric floors and tolerances** | Replaces my single 2-point tolerance. They live in an `evaluation:` block in `embedding_registry.yaml`. |
+| **A file with no golden set is not auto-promoted** | This replaces my "promote on integrity only" default. The version is indexed but not current, with status `pending_review`. A new `POST …/promote` makes it current. `allow_promotion_without_golden: false` is the default. |
+| **`minimum_valid_queries: 20`** | Fewer queries than that also gives `pending_review`. |
+| **Reader isolation is mandatory** | It is a real hole: a candidate's rows are in the live table before they are scored, so an unfiltered reader sees even a rejected version. See below. |
+| **Promotion checks the baseline** | The in-process `_exclusive` guard doesn't cover a second API worker. Promotion becomes one transaction that takes a per-file advisory lock and checks that the baseline is still current. If it isn't, the result is a 409 and nothing changes. |
+| **Separate evaluate and promote, with one atomic promote function** | The pipeline calls it on PASS. The `promote` endpoint calls it for approvals. `evaluate` re-scores and, on PASS, promotes the same way. |
+| **Score each version with the model recorded on its own row** | Version rows already store `metadata.model`. Query embeddings are cached per model. |
+| **A lighter module split** | I'll use `evaluation/` with `integrity`, `golden`, `metrics`, `retrieval`, `decision` and `evaluator`. Regression comparison lives inside `decision`. |
+
+## What I drop or change, and why
+| Pasted point | Decision |
+|---|---|
+| Add `chunk_id` and `file_version_id` to metadata | **Drop.** Each record produces exactly one chunk today, so `chunk_id` equals `record_key`. `metadata.versions` already lists every version a row belongs to, and `file_id` is implied by the per-file table. I'll add only `record_key`, and add `chunk_id` when a chunker emits several chunks per record. |
+| A new current-version pointer | **Drop.** `file_versions.is_current` already exists, with a partial unique index that allows one current row per file. |
+| Eight lifecycle statuses | **Trim.** Runs are synchronous and progress is in memory, so the transient states add nothing. I'll add only `rejected`, `evaluation_failed` and `pending_review` to the existing `ingested` and `failed`. |
+| Extra columns `evaluator_version`, `golden_set_hash`, `embedding_config_hash` | **Trim.** `metadata_hash` is already the config hash. The other two go inside `eval_metrics`. The only new columns are `eval_metrics`, `decision` and `evaluated_at`. |
+| New `/evaluation` and `/compare` endpoints | **Fold into the existing ones.** `GET …/versions/{n}` returns the baseline vs candidate comparison and per-query detail. The version list returns summaries only. |
+| Idempotency and recovery of incomplete runs | **Already there.** An unchanged file is skipped, the push skips chunk texts that already exist, and `(file_id, version_number)` is the primary key. Rows pushed without a version row are re-tagged on the next run. |
+
+## Reader isolation without a staging table
+After promotion, the push creates or replaces a view `<table>_current`, which shows only rows tagged with the current version. Promotion and rollback then only flip `is_current`, so they stay atomic and a reader switches in one transaction. I'll test that a reader of the view sees only the current version.
+
+Readers in other repos (the ASCEND app) must switch from `<table>` to `<table>_current`. I can't change or verify that from here. Until they do, rows from a rejected version are visible to them.
+
+## Revised plan, with a review stop after Phase 1
+1. **Database, lifecycle, isolation (stop here for your review).**
+   - Alembic `0002`: `eval_metrics`, `decision` and `evaluated_at`, plus the new statuses.
+   - `record_key` in row metadata, backfilled on kept rows.
+   - The `_current` view.
+   - The atomic `promote()` with baseline check and advisory lock.
+2. **Evaluation modules.**
+   - P0 integrity: counts, dimension, NaN or Infinity, empty vectors, empty text, duplicate keys.
+   - Golden loader: version, sha256, graded relevance.
+   - Recall@5, Recall@10, nDCG@10 and MRR, per query and in total.
+   - A deterministic decision: floors first, then regression tolerances, with the first version checked on floors only. Query-embedding retries are bounded by `retry_count`.
+3. **Pipeline wiring.**
+   - A P0 failure stops before the push.
+   - Otherwise: push, then score candidate and baseline, then decide, then promote, reject or mark `evaluation_failed`.
+   - Add an "Evaluating" step to the progress bar.
+4. **API and access.**
+   - `POST …/evaluate` and `POST …/promote`.
+   - Rollback refuses any non-`ingested` version.
+   - `promote` requires role `approver`; existing endpoints keep their current rule.
+5. **Golden sets.** A generator for the 2 local files, producing at least 20 queries each, saved as `config/golden/*.json` for owner review.
+6. **UI.** Status, decision and reason, the baseline-vs-candidate matrix, per-query expected vs retrieved with the missing records, and a Promote button for `pending_review`.
+7. **Tests, docs and a real Vertex run on the 2 files.**
+   - Tests cover each acceptance row of the pasted table: bad dimension, NaN, duplicate key, regression, evaluation timeout, two concurrent ingestions, failed promotion, unauthorized promote, rollback, no golden set, and reader sees only current.
+   - Update `evaluation_plan.md`, `ingestion_plan.md` and the README.
+
+## Behaviour changes you should know about
+- **Existing Stage 1 tests change.** Today a run without a golden set becomes current immediately. After this change it becomes `pending_review`, so tests that expect "ingested means current" need the config switched.
+- **The other 3 registered files won't auto-promote.** Their sources aren't local and they have no golden sets, so each needs a manual Promote or a golden set first.
+
+## Pre-existing limit I'd flag, not fix
+The push skips chunk texts that already exist and ignores the model. After a model change, rows with identical text keep their old-model vectors but get tagged to the new version, so scoring would mix models. I'd treat a model change as unsupported for now and add a P0 guard that fails such a run. Tell me if you'd rather I leave it out.
+
+## Defaults I'll use
+- Reader isolation uses the `_current` view.
+- `promote` needs role `approver`, and the dev owner is granted it in `start_all.sh`.
+- Thresholds are the pasted values minus latency: Recall@5 floor 0.80, Recall@10 0.90, MRR 0.70, nDCG@10 0.80, with tolerances 0.02 (0.03 for nDCG). They are starting values to tune on real runs.
+
+Say "go" to start Phase 1, or tell me what to change.
